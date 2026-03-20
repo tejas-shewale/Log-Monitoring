@@ -1,31 +1,69 @@
-import { useEffect, useState } from "react";
+import React, { useEffect, useState, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
-import { getApplications, getErrors } from "../services/api";
+import { getApplications, getErrors, resetDatabase, sendReport } from "../services/api";
+import ReportModal from "./ReportModal";
 
 function LogsTable() {
   const navigate = useNavigate();
   const [applications, setApplications] = useState([]);
   const [selectedApps, setSelectedApps] = useState(new Set());
   const [errorDetails, setErrorDetails] = useState({});
+  const [appStatus, setAppStatus] = useState({});
   const [startTime, setStartTime] = useState('');
   const [endTime, setEndTime] = useState('');
+  const [autoRefreshInterval, setAutoRefreshInterval] = useState(0);
+  const [isAutoRefreshing, setIsAutoRefreshing] = useState(false);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reportTarget, setReportTarget] = useState(null);
+  const [reportErrorMsg, setReportErrorMsg] = useState('');
+  const [reportFeedback, setReportFeedback] = useState('');
 
-  const fetchApplications = async (start = '', end = '') => {
-    try {
-      const params = {};
-      if (start) params.start_time = start;
-      if (end) params.end_time = end;
-      const res = await getApplications(params);
-      console.log(res.data);
-      setApplications(res.data);
-    } catch (err) {
-      console.error(err);
-    }
-  };
+const fetchApplications = useCallback(async (start = '', end = '') => {
+  try {
+    const params = {};
+    if (start) params.start_time = new Date(start).toISOString();
+    if (end) params.end_time = new Date(end).toISOString();
+
+    const res = await getApplications(params);
+    setApplications(res.data);
+
+    // ⚠️ Use functional update instead of appStatus dependency
+    setAppStatus((prev) => {
+      const status = {};
+      res.data.forEach((app) => {
+        status[app.application] = prev[app.application] || 'Not Open';
+      });
+      return { ...status, ...prev };
+    });
+
+  } catch (err) {
+    console.error(err);
+  }
+}, []);   // ✅ EMPTY DEPENDENCY
 
   useEffect(() => {
-    fetchApplications(); // eslint-disable-line react-hooks/set-state-in-effect
-  }, []);
+    // fetchApplications sets component state; we are intentionally calling it once on mount.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    fetchApplications();
+  }, [fetchApplications]);
+
+  useEffect(() => {
+    let timer = null;
+    if (autoRefreshInterval > 0) {
+      setIsAutoRefreshing(true);
+      timer = setInterval(() => {
+        fetchApplications(startTime, endTime);
+      }, autoRefreshInterval);
+    } else {
+      setIsAutoRefreshing(false);
+    }
+
+    return () => {
+      if (timer) {
+        clearInterval(timer);
+      }
+    };
+  }, [autoRefreshInterval, startTime, endTime, fetchApplications]);
 
   const handleCheckboxChange = (appName) => {
     const newSelected = new Set(selectedApps);
@@ -57,10 +95,83 @@ function LogsTable() {
       setSelectedApps(new Set());
       setErrorDetails({});
     } else {
-      const allApps = applications.map(app => app.application);
+      const allApps = applications.map((app) => app.application);
       setSelectedApps(new Set(allApps));
-      allApps.forEach(app => fetchErrorDetails(app));
+      allApps.forEach((app) => fetchErrorDetails(app));
     }
+  };
+
+  const handleStatusChange = (appName, status) => {
+    setAppStatus((prev) => ({ ...prev, [appName]: status }));
+  };
+
+  const buildErrorSummary = (appName) => {
+    const errorsForApp = errorDetails[appName] || [];
+    if (!errorsForApp.length) {
+      return 'No errors available for this app.';
+    }
+
+    const countGroup = errorsForApp.reduce((acc, err) => {
+      const root = err.message.split('\n')[0];
+      acc[root] = (acc[root] || 0) + (err.count || 1);
+      return acc;
+    }, {});
+
+    const typeLines = Object.entries(countGroup)
+      .map(([errorText, count]) => `- ${count} x ${errorText}`)
+      .join('\n');
+
+    const details = errorsForApp
+      .map((err, idx) => `${idx + 1}. [${err.count}] ${err.message}`)
+      .join('\n\n');
+
+    return `Application: ${appName}\n` +
+      `Types today: ${Object.keys(countGroup).length} (see list below)\n\n` +
+      `Type counts:\n${typeLines}\n\n` +
+      `All entries:\n${details}`;
+  };
+
+  const openReport = (appName) => {
+    setReportTarget(appName);
+    setReportErrorMsg(buildErrorSummary(appName));
+    setReportFeedback('');
+    setReportOpen(true);
+  };
+
+  const handleResetDatabase = async () => {
+    try {
+      await resetDatabase();
+      await fetchApplications(startTime, endTime);
+      alert('Database reset completed; logs will be ingested again.');
+    } catch (err) {
+      console.error(err);
+      alert('Database reset failed. Check console logs.');
+    }
+  };
+
+  const submitReport = async (data) => {
+    try {
+      const payload = {
+        application: reportTarget,
+        error: reportErrorMsg,
+        status: data.status,
+        reporter: data.reporter,
+        subject: data.subject,
+        message: data.message,
+        developers: data.developers,
+        error_summary: reportErrorMsg,
+      };
+      const res = await sendReport(payload);
+      if (res.data?.status === 'ok') {
+        setReportFeedback('Report sent successfully.');
+      } else {
+        setReportFeedback('Report could not be sent.');
+      }
+    } catch (err) {
+      console.error(err);
+      setReportFeedback('Report submission failed.');
+    }
+    setReportOpen(false);
   };
 
   return (
@@ -96,6 +207,36 @@ function LogsTable() {
           </button>
         </div>
       </div>
+      <div className="flex flex-wrap justify-start items-center mb-2 gap-2">
+        <button
+          onClick={() => fetchApplications(startTime, endTime)}
+          className="px-4 py-2 bg-blue-500 text-white rounded hover:bg-blue-600"
+        >
+          Refresh
+        </button>
+        <button
+          onClick={handleResetDatabase}
+          className="px-4 py-2 bg-red-500 text-white rounded hover:bg-red-600"
+        >
+          Reset Database
+        </button>
+        <div className="flex items-center gap-2">
+          <label className="text-sm">Auto refresh:</label>
+          <select
+            value={autoRefreshInterval}
+            onChange={(e) => setAutoRefreshInterval(Number(e.target.value))}
+            className="border rounded px-2 py-1"
+          >
+            <option value={0}>Off</option>
+            <option value={10000}>10 sec</option>
+            <option value={20000}>20 sec</option>
+            <option value={30000}>30 sec</option>
+            <option value={60000}>1 min</option>
+            <option value={1800000}>30 min</option>
+          </select>
+          <span className="text-xs text-gray-600">{isAutoRefreshing ? 'Auto refresh ON' : 'Auto refresh OFF'}</span>
+        </div>
+      </div>
       <div className="overflow-auto">
         <table className="w-full text-sm">
           <thead>
@@ -107,72 +248,91 @@ function LogsTable() {
                   onChange={handleSelectAll}
                 />
               </th>
-              <th className="text-left p-3 font-semibold">
-                Application
-              </th>
-              <th className="text-left p-3 font-semibold">
-                Monitoring Period
-              </th>
-              <th className="text-left p-3 font-semibold">
-                Error Types
-              </th>
-              <th className="text-left p-3 font-semibold">
-                Warns
-              </th>
+              <th className="text-left p-3 font-semibold">Application</th>
+              <th className="text-left p-3 font-semibold">Time Range</th>
+              <th className="text-left p-3 font-semibold">Error Types</th>
+              <th className="text-left p-3 font-semibold">Warns</th>
+              <th className="text-left p-3 font-semibold">STATUS</th>
             </tr>
           </thead>
           <tbody>
             {applications.map((app) => (
-              <tr
-                key={app.application}
-                className="border-b hover:bg-gray-50 transition"
-              >
-                <td className="p-3">
-                  <input
-                    type="checkbox"
-                    checked={selectedApps.has(app.application)}
-                    onChange={() => handleCheckboxChange(app.application)}
-                  />
-                </td>
-                <td className="p-3">
-                  <button
-                    onClick={() => navigate(`/application/${app.application}`)}
-                    className="text-blue-600 hover:text-blue-800 underline"
-                  >
-                    {app.application}
-                  </button>
-                </td>
-                <td className="p-3 text-gray-600">
-                  {app.monitoring_from && app.monitoring_to ? 
-                    `${new Date(app.monitoring_from).toLocaleString()} - ${new Date(app.monitoring_to).toLocaleString()}` : 
-                    'No logs yet'}
-                </td>
-                <td className="p-3 text-gray-500">
-                  {app.error_types}
-                </td>
-                <td className="p-3 font-mono text-gray-800">
-                  {app.warns}
-                </td>
-              </tr>
+              <React.Fragment key={app.application}>
+                <tr
+                  className="border-b hover:bg-gray-50 transition"
+                >
+                  <td className="p-3">
+                    <input
+                      type="checkbox"
+                      checked={selectedApps.has(app.application)}
+                      onChange={() => handleCheckboxChange(app.application)}
+                    />
+                  </td>
+                  <td className="p-3">
+                    <button
+                      onClick={() => navigate(`/application/${app.application}`)}
+                      className="text-blue-600 hover:text-blue-800 underline"
+                    >
+                      {app.application}
+                    </button>
+                  </td>
+                  <td className="p-3 text-gray-600">
+                    {app.monitoring_from && app.monitoring_to ?
+                      `${new Date(app.monitoring_from).toLocaleString()} - ${new Date(app.monitoring_to).toLocaleString()}` :
+                      'No logs yet'}
+                  </td>
+                  <td className="p-3 text-gray-500">{app.error_types}</td>
+                  <td className="p-3 font-mono text-gray-800">{app.warns}</td>
+                  <td className="p-3">
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={appStatus[app.application] || 'Not Open'}
+                        onChange={(e) => handleStatusChange(app.application, e.target.value)}
+                        className="border rounded px-2 py-1 text-sm"
+                      >
+                        <option>Not Open</option>
+                        <option>Open</option>
+                        <option>Close</option>
+                        <option>Resolved</option>
+                      </select>
+                      <button
+                        onClick={() => openReport(app.application)}
+                        className="px-2 py-1 text-xs rounded bg-red-500 text-white hover:bg-red-600"
+                      >
+                        Report
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+                {selectedApps.has(app.application) && errorDetails[app.application] && (
+                  <tr className="bg-gray-50">
+                    <td colSpan="6" className="p-4">
+                      <h4 className="text-lg font-medium mb-2">{app.application} Errors</h4>
+                      <ul className="list-disc list-inside space-y-1">
+                        {errorDetails[app.application].map((error, index) => (
+                          <li key={error.id || index} className="text-gray-700">
+                            <strong>Type {index + 1}:</strong> {error.message} (<span className="font-semibold">{error.count}</span>)
+                          </li>
+                        ))}
+                      </ul>
+                    </td>
+                  </tr>
+                )}
+              </React.Fragment>
             ))}
           </tbody>
         </table>
       </div>
-      {Object.keys(errorDetails).length > 0 && (
-        <div className="mt-8">
-          <h3 className="text-xl font-semibold mb-4">Error Details</h3>
-          {Object.entries(errorDetails).map(([appName, errors]) => (
-            <div key={appName} className="mb-6">
-              <h4 className="text-lg font-medium mb-2">{appName} Errors</h4>
-              <ul className="list-disc list-inside space-y-1">
-                {errors.map((error, index) => (
-                  <li key={index} className="text-gray-700">
-                    {error.message} ({error.count})
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ))}
+      <ReportModal
+        open={reportOpen}
+        onClose={() => setReportOpen(false)}
+        appName={reportTarget}
+        errorMessage={reportErrorMsg}
+        onSubmit={submitReport}
+      />
+      {reportFeedback && (
+        <div className="fixed bottom-4 right-4 bg-green-100 text-green-700 border border-green-300 p-2 rounded">
+          {reportFeedback}
         </div>
       )}
     </div>

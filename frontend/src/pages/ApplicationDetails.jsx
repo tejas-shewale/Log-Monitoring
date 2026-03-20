@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { getApplication, getErrors, getWarnings, getSimilarErrors } from '../services/api';
+import { getApplication, getErrors, getWarnings, getWarningRows, getSimilarErrors } from '../services/api';
 
 function ApplicationDetails() {
   const { appName } = useParams();
@@ -9,26 +9,24 @@ function ApplicationDetails() {
   const [appDetails, setAppDetails] = useState(null);
   const [errors, setErrors] = useState([]);
   const [warnings, setWarnings] = useState([]);
-  const [similarErrors, setSimilarErrors] = useState(null);
+  const [warningSummary, setWarningSummary] = useState({ count: 0 });
+  const [warningPage, setWarningPage] = useState(0);
+  const [hasMoreWarnings, setHasMoreWarnings] = useState(true);
+  const [warningLoading, setWarningLoading] = useState(false);
+  const [similarErrorsMap, setSimilarErrorsMap] = useState({});
 
   const [startTime, setStartTime] = useState('');
   const [endTime, setEndTime] = useState('');
+  const WARNING_PAGE_LIMIT = 10;
 
   const [expandedError, setExpandedError] = useState(null);
-  const [expandedWarning, setExpandedWarning] = useState(null);
 
   const [showAllErrors, setShowAllErrors] = useState(false);
   const [showWarningsDetail, setShowWarningsDetail] = useState(false);
+  const [autoRefreshInterval, setAutoRefreshInterval] = useState(0);
+  const [isAutoRefreshing, setIsAutoRefreshing] = useState(false);
 
   const [loading, setLoading] = useState(true);
-
-  const formatForInput = (iso) => {
-    if (!iso) return '';
-    const dt = new Date(iso);
-    // datetime-local expects local time without timezone
-    const pad = (n) => String(n).padStart(2, '0');
-    return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
-  };
 
   const buildParams = () => {
     const params = {};
@@ -37,14 +35,10 @@ function ApplicationDetails() {
     return params;
   };
 
-  useEffect(() => {
-    fetchData();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [appName]);
 
   const fetchData = async () => {
     setLoading(true);
-    setSimilarErrors(null);
+    setSimilarErrorsMap({});
 
     const params = buildParams();
 
@@ -56,7 +50,11 @@ function ApplicationDetails() {
       ]);
       setAppDetails(appRes.data);
       setErrors(errorsRes.data);
-      setWarnings(warningsRes.data);
+      setWarningSummary(warningsRes.data?.[0] || { count: 0 });
+      setWarnings([]);
+      setWarningPage(0);
+      setHasMoreWarnings(true);
+      await loadWarnings(true);
     } catch (err) {
       console.error(err);
     } finally {
@@ -64,30 +62,96 @@ function ApplicationDetails() {
     }
   };
 
+  useEffect(() => {
+    fetchData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [appName]);
+
+  useEffect(() => {
+    let timer = null;
+    if (autoRefreshInterval > 0) {
+      setIsAutoRefreshing(true);
+      timer = setInterval(fetchData, autoRefreshInterval);
+    } else {
+      setIsAutoRefreshing(false);
+    }
+
+    return () => {
+      if (timer) clearInterval(timer);
+    };
+  }, [autoRefreshInterval, fetchData]);
+
+  
+
   const refresh = () => {
     fetchData();
+  };
+
+  const loadWarnings = async (reset = false) => {
+    if (warningLoading) return;
+    setWarningLoading(true);
+
+    try {
+      const page = reset ? 0 : warningPage;
+      const offset = page * WARNING_PAGE_LIMIT;
+      const params = buildParams();
+      params.offset = offset;
+      params.limit = WARNING_PAGE_LIMIT;
+
+      const res = await getWarningRows(appName, params);
+      const newWarnings = res.data || [];
+
+      setWarnings((prev) => (reset ? newWarnings : [...prev, ...newWarnings]));
+      setHasMoreWarnings(newWarnings.length === WARNING_PAGE_LIMIT);
+
+      if (reset) {
+        setWarningPage(1);
+      } else {
+        setWarningPage(page + 1);
+      }
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setWarningLoading(false);
+    }
+  };
+
+  const handleWarningScroll = (event) => {
+    const element = event.target;
+    if (!hasMoreWarnings || warningLoading) return;
+    if (element.scrollHeight - element.scrollTop <= element.clientHeight + 10) {
+      loadWarnings();
+    }
   };
 
   const handleFetchSimilar = async (errorId) => {
     try {
       const params = buildParams();
       const res = await getSimilarErrors(appName, errorId, params);
-      setSimilarErrors(res.data);
+      setSimilarErrorsMap((prev) => ({ ...prev, [errorId]: res.data }));
     } catch (err) {
       console.error(err);
     }
+  };
+
+  const handleCloseSimilar = (errorId) => {
+    setSimilarErrorsMap((prev) => {
+      const updated = { ...prev };
+      delete updated[errorId];
+      return updated;
+    });
   };
 
   if (loading) {
     return <div className="min-h-screen p-8">Loading...</div>;
   }
 
-  const warnSummary = warnings[0] || { count: 0, message: 'Warnings' };
+  const warnSummary = warningSummary || { count: 0, message: 'Warnings' };
   const totalErrorCount = errors.reduce((sum, e) => sum + (e.count || 0), 0);
 
   return (
     <div className="bg-gray-100 min-h-screen p-8">
-      <div className="max-w-4xl mx-auto">
+      <div className="max-w-6xl mx-auto">
         <div className="flex items-center justify-between mb-4">
           <button
             onClick={() => navigate('/')}
@@ -101,6 +165,22 @@ function ApplicationDetails() {
           >
             Refresh
           </button>
+          <div className="flex items-center gap-2">
+            <label className="text-sm">Auto refresh:</label>
+            <select
+              value={autoRefreshInterval}
+              onChange={(e) => setAutoRefreshInterval(Number(e.target.value))}
+              className="border rounded px-2 py-1"
+            >
+              <option value={0}>Off</option>
+              <option value={10000}>10 sec</option>
+              <option value={20000}>20 sec</option>
+              <option value={30000}>30 sec</option>
+              <option value={60000}>1 min</option>
+              <option value={1800000}>30 min</option>
+            </select>
+            <span className="text-xs text-gray-600">{isAutoRefreshing ? 'Auto refresh ON' : 'Auto refresh OFF'}</span>
+          </div>
         </div>
 
         <div className="bg-white border shadow-sm rounded-lg p-6 mb-6">
@@ -133,7 +213,7 @@ function ApplicationDetails() {
 
             {appDetails && (
               <div>
-                <h2 className="text-lg font-semibold">Monitoring Period</h2>
+                <h2 className="text-lg font-semibold">Time Range</h2>
                 <p className="text-gray-600 mt-2">
                   From: {appDetails.monitoring_from ? new Date(appDetails.monitoring_from).toLocaleString() : 'N/A'}
                   <br />
@@ -159,7 +239,7 @@ function ApplicationDetails() {
                     <span className="font-medium">Type {index + 1}</span>
                     <span className="text-red-600 font-semibold">({error.count} Times)</span>
                   </div>
-                  <p className="text-gray-700 text-sm break-words mb-2">{error.message}</p>
+                  <pre className="text-gray-700 text-sm whitespace-pre-wrap mb-2">{error.message}</pre>
                   <div className="flex flex-wrap gap-2">
                     <button
                       onClick={() => setExpandedError(expandedError === error.id ? null : error.id)}
@@ -195,6 +275,57 @@ function ApplicationDetails() {
                       )}
                     </div>
                   )}
+
+                  {similarErrorsMap[error.id] && (
+                    <div className="mt-4 p-3 bg-green-50 border border-green-200 rounded">
+                      <div className="flex justify-between items-center mb-2">
+                        <h3 className="font-semibold">Similar Errors (Total: {similarErrorsMap[error.id].total_similar_count})</h3>
+                        <button
+                          onClick={() => handleCloseSimilar(error.id)}
+                          className="text-sm text-red-500 hover:text-red-700"
+                        >
+                          Close Similar
+                        </button>
+                      </div>
+                      <div className="space-y-3">
+                        <div className="p-2 bg-white rounded border">
+                          <p className="text-xs text-gray-600">Base Error:</p>
+                          {similarErrorsMap[error.id].base_error.context_before && (
+                            <div className="text-xs text-gray-500 mb-1">
+                              <strong>Before:</strong>
+                              <pre className="whitespace-pre-wrap">{similarErrorsMap[error.id].base_error.context_before}</pre>
+                            </div>
+                          )}
+                          <pre className="whitespace-pre-wrap text-sm text-red-600">{similarErrorsMap[error.id].base_error.message}</pre>
+                          {similarErrorsMap[error.id].base_error.context_after && (
+                            <div className="text-xs text-gray-500 mt-1">
+                              <strong>After:</strong>
+                              <pre className="whitespace-pre-wrap">{similarErrorsMap[error.id].base_error.context_after}</pre>
+                            </div>
+                          )}
+                          <p className="text-xs text-gray-500">Count: {similarErrorsMap[error.id].base_error.count}</p>
+                        </div>
+                        {similarErrorsMap[error.id].similar_errors.map((sim) => (
+                          <div key={sim.id} className="p-2 bg-white rounded border">
+                            <p className="text-xs text-gray-600">Similar Error (count: {sim.count})</p>
+                            {sim.context_before && (
+                              <div className="text-xs text-gray-500 mb-1">
+                                <strong>Before:</strong>
+                                <pre className="whitespace-pre-wrap">{sim.context_before}</pre>
+                              </div>
+                            )}
+                            <pre className="whitespace-pre-wrap text-sm text-red-600">{sim.message}</pre>
+                            {sim.context_after && (
+                              <div className="text-xs text-gray-500 mt-1">
+                                <strong>After:</strong>
+                                <pre className="whitespace-pre-wrap">{sim.context_after}</pre>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -209,25 +340,6 @@ function ApplicationDetails() {
             )}
           </div>
 
-          {/* Similar Errors Section */}
-          {similarErrors && (
-            <div className="mb-8">
-              <h2 className="text-xl font-semibold mb-4">Similar Errors (Total: {similarErrors.total_similar_count})</h2>
-              <div className="space-y-4">
-                <div className="border rounded p-4 bg-yellow-50">
-                  <p className="text-sm font-medium">Base error (selected):</p>
-                  <p className="text-sm break-words">{similarErrors.base_error.message}</p>
-                  <p className="text-xs text-gray-600">Count: {similarErrors.base_error.count}</p>
-                </div>
-                {similarErrors.similar_errors.map((err) => (
-                  <div key={err.id} className="border rounded p-4">
-                    <p className="text-sm break-words">{err.message}</p>
-                    <p className="text-xs text-gray-600">Count: {err.count}</p>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
 
           {/* Warnings Section */}
           <div className="mb-8">
@@ -239,23 +351,40 @@ function ApplicationDetails() {
               </div>
               <div className="flex flex-wrap gap-2">
                 <button
-                  onClick={() => setShowWarningsDetail(!showWarningsDetail)}
+                  onClick={() => {
+                    setShowWarningsDetail(!showWarningsDetail);
+                    if (!showWarningsDetail) {
+                      setWarnings([]);
+                      setWarningPage(0);
+                      setHasMoreWarnings(true);
+                      loadWarnings(true);
+                    }
+                  }}
                   className="px-3 py-1 bg-yellow-500 text-white rounded hover:bg-yellow-600 text-sm"
                 >
-                  {showWarningsDetail ? 'Hide Warning Samples' : 'Show Warning Samples'}
+                  {showWarningsDetail ? 'Hide Warning Logs' : 'Show Warning Logs'}
                 </button>
               </div>
-              {showWarningsDetail && warnings.length > 0 && (
-                <div className="mt-4">
-                  <p className="text-sm text-gray-600 mb-2">Warning messages (sample):</p>
-                  <div className="space-y-2">
-                    {warnings.slice(0, 10).map((warning) => (
-                      <div key={warning.id} className="p-2 bg-white border rounded">
-                        <p className="text-xs break-words">{warning.message}</p>
-                        <p className="text-[11px] text-gray-500">Count: {warning.count}</p>
-                      </div>
-                    ))}
-                  </div>
+
+              {showWarningsDetail && (
+                <div
+                  className="mt-4 max-h-72 overflow-y-auto space-y-2 border rounded p-2"
+                  onScroll={handleWarningScroll}
+                >
+                  {warnings.map((warning) => (
+                    <div key={warning.id} className="p-2 bg-white border rounded">
+                      <p className="text-xs break-words whitespace-pre-wrap">{warning.message}</p>
+                      <p className="text-[11px] text-gray-500">Count: {warning.count}</p>
+                      <p className="text-[11px] text-gray-400">{warning.first_seen} - {warning.last_seen}</p>
+                    </div>
+                  ))}
+                  {warningLoading && <p className="text-xs text-gray-500">Loading more warnings...</p>}
+                  {!hasMoreWarnings && !warningLoading && warnings.length > 0 && (
+                    <p className="text-xs text-gray-500">No more warnings</p>
+                  )}
+                  {!warningLoading && warnings.length === 0 && (
+                    <p className="text-xs text-gray-500">No warning logs yet.</p>
+                  )}
                 </div>
               )}
             </div>

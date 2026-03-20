@@ -4,4 +4,4 @@ WORKDIR /app
 
 COPY . .
 
-CMD ["python", "scanner2server.py"]
+CMD ["python", "zone.py"]
