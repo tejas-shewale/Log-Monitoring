@@ -27,13 +27,13 @@ const fetchApplications = useCallback(async (start = '', end = '') => {
     const res = await getApplications(params);
     setApplications(res.data);
 
-    // ⚠️ Use functional update instead of appStatus dependency
+    // Load status from backend if available, otherwise keep existing manual status
     setAppStatus((prev) => {
       const status = {};
       res.data.forEach((app) => {
-        status[app.application] = prev[app.application] || 'Not Open';
+        status[app.application] = app.status || prev[app.application] || 'Not Open';
       });
-      return { ...status, ...prev };
+      return { ...prev, ...status };
     });
 
   } catch (err) {
@@ -44,8 +44,8 @@ const fetchApplications = useCallback(async (start = '', end = '') => {
   useEffect(() => {
     // fetchApplications sets component state; we are intentionally calling it once on mount.
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    fetchApplications();
-  }, [fetchApplications]);
+    fetchApplications(startTime, endTime);
+  }, [fetchApplications, startTime, endTime]);
 
   useEffect(() => {
     let timer = null;
@@ -132,10 +132,7 @@ const fetchApplications = useCallback(async (start = '', end = '') => {
   };
 
   const openReport = (appName) => {
-    setReportTarget(appName);
-    setReportErrorMsg(buildErrorSummary(appName));
-    setReportFeedback('');
-    setReportOpen(true);
+    navigate(`/report/${appName}`);
   };
 
   const handleResetDatabase = async () => {
@@ -152,18 +149,19 @@ const fetchApplications = useCallback(async (start = '', end = '') => {
   const submitReport = async (data) => {
     try {
       const payload = {
-        application: reportTarget,
-        error: reportErrorMsg,
-        status: data.status,
+        application: data.application,
         reporter: data.reporter,
         subject: data.subject,
         message: data.message,
         developers: data.developers,
-        error_summary: reportErrorMsg,
+        cc: data.cc,
+        error_summary: data.error_summary,
       };
       const res = await sendReport(payload);
-      if (res.data?.status === 'ok') {
+      if (res.data?.status === 'ok' && res.data?.email_sent) {
         setReportFeedback('Report sent successfully.');
+      } else if (res.data?.status === 'ok' && !res.data?.email_sent) {
+        setReportFeedback('Report saved but email could not be sent.');
       } else {
         setReportFeedback('Report could not be sent.');
       }
@@ -250,7 +248,7 @@ const fetchApplications = useCallback(async (start = '', end = '') => {
               </th>
               <th className="text-left p-3 font-semibold">Application</th>
               <th className="text-left p-3 font-semibold">Time Range</th>
-              <th className="text-left p-3 font-semibold">Error Types</th>
+              <th className="text-left p-3 font-semibold">Errors</th>
               <th className="text-left p-3 font-semibold">Warns</th>
               <th className="text-left p-3 font-semibold">STATUS</th>
             </tr>

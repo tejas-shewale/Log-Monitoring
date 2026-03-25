@@ -1,7 +1,6 @@
 from apscheduler.schedulers.background import BackgroundScheduler
 from docker_service import read_logs
-from database import SessionLocal
-from models import LogSummary
+from database import log_summary_collection
 from datetime import datetime, timedelta
 import threading
 
@@ -15,17 +14,12 @@ def start_log_reading():
     thread.start()
 
 def cleanup_old_logs():
-    db = SessionLocal()
     try:
         cutoff = datetime.utcnow() - timedelta(hours=24)
-        db.query(LogSummary).filter(LogSummary.last_seen < cutoff).delete()
-        db.commit()
-        print("Cleaned up old logs (24h retention)")
+        result = log_summary_collection.delete_many({"last_seen": {"$lt": cutoff}})
+        print(f"Cleaned up {result.deleted_count} old logs (24h retention)")
     except Exception as e:
         print(f"Error cleaning up logs: {e}")
-        db.rollback()
-    finally:
-        db.close()
 
 scheduler = BackgroundScheduler()
 # Start log reading immediately

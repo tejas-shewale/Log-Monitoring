@@ -1,11 +1,13 @@
 import os
 import docker
 import re
-from models import LogSummary
-from database import SessionLocal
-from similarity_service import find_similar_error
+
+from pymysql import OperationalError
+from pymongo.errors import DuplicateKeyError
+from database import log_summary_collection
+from database import db
+from similarity_service import find_similar_error, compute_error_fingerprint
 from datetime import datetime
-from sqlalchemy.exc import DataError, OperationalError
 from time import sleep
 import threading
 
@@ -146,11 +148,27 @@ def append_log_event_context(existing_context, event_text, max_events=5):
 
 def get_context_logs(container_name, index):
     events = log_buffers.get(container_name, [])
-    # Include 5 previous and 5 subsequent events
+    # Include 5 previous and 5 subsequent events, but deduplicate by event text
     before_events = events[max(0, index - 5): index]
     after_events = events[index + 1: index + 6]
-    before_text = "\n\n---\n\n".join(format_log_event(e) for e in before_events)
-    after_text = "\n\n---\n\n".join(format_log_event(e) for e in after_events)
+
+    seen_texts = set()
+    deduped_before = []
+    for e in before_events:
+        text = format_log_event(e)
+        if text not in seen_texts:
+            seen_texts.add(text)
+            deduped_before.append(e)
+
+    deduped_after = []
+    for e in after_events:
+        text = format_log_event(e)
+        if text not in seen_texts:
+            seen_texts.add(text)
+            deduped_after.append(e)
+
+    before_text = "\n\n---\n\n".join(format_log_event(e) for e in deduped_before[-5:])  # Keep last 5
+    after_text = "\n\n---\n\n".join(format_log_event(e) for e in deduped_after[:5])   # Keep first 5
     return before_text, after_text
 
 
@@ -161,78 +179,150 @@ def commit_log_event(container_name, event):
     app_name = container_name
     event_text = format_log_event(event)
 
-    db = SessionLocal()
     try:
         if event['type'] == 'error':
-            existing_errors = db.query(LogSummary).filter_by(application=app_name, log_type='error').all()
+            fingerprint = compute_error_fingerprint(event_text)
+            now = datetime.utcnow()
+
+            if fingerprint:
+                existing_error = log_summary_collection.find_one_and_update(
+                    {"application": app_name, "log_type": "error", "fingerprint": fingerprint},
+                    {
+                        "$inc": {"count": 1},
+                        "$set": {"last_seen": now, "fingerprint": fingerprint}
+                    },
+                    return_document=True
+                )
+
+                if existing_error:
+                    event['db_id'] = str(existing_error["_id"])
+                    event['finished'] = True
+                    container_last_event[container_name] = {'id': str(existing_error["_id"]), 'after_count': 0}
+                    return
+
+            # Fuzzy fallback when fingerprint not found
+            existing_errors = list(log_summary_collection.find({"application": app_name, "log_type": "error"}))
             similar = find_similar_error(event_text, existing_errors)
             if similar:
-                similar.count += 1
-                similar.last_seen = datetime.utcnow()
-                if event.get('context_before') and not similar.context_before:
-                    similar.context_before = truncate_text(event['context_before'], MAX_CONTEXT_LENGTH)
-                if event.get('context_after') and not similar.context_after:
-                    similar.context_after = truncate_text(event['context_after'], MAX_CONTEXT_LENGTH)
-                safe_commit(db)
-                event['db_id'] = similar.id
+                log_summary_collection.update_one(
+                    {"_id": similar["_id"]},
+                    {
+                        "$inc": {"count": 1},
+                        "$set": {"last_seen": now, "fingerprint": fingerprint or similar.get('fingerprint', None)}
+                    }
+                )
+                event['db_id'] = str(similar["_id"])
                 event['finished'] = True
-                container_last_event[container_name] = {'id': similar.id, 'after_count': 0}
+                container_last_event[container_name] = {'id': str(similar["_id"]), 'after_count': 0}
                 return
 
-            new_error = LogSummary(
-                application=app_name,
-                log_type='error',
-                message=truncate_text(event_text, MAX_LOG_MESSAGE_LENGTH),
-                count=1,
-                first_seen=datetime.utcnow(),
-                last_seen=datetime.utcnow(),
-                context_before=truncate_text(event.get('context_before', ''), MAX_CONTEXT_LENGTH),
-                context_after=truncate_text(event.get('context_after', ''), MAX_CONTEXT_LENGTH),
-            )
-            db.add(new_error)
-            safe_commit(db)
-            event['db_id'] = new_error.id
-            event['finished'] = True
-            container_last_event[container_name] = {'id': new_error.id, 'after_count': 0}
-            return
+            # Create new error with fingerprint and retry on duplicate key if race condition
+            new_error = {
+                "application": app_name,
+                "log_type": "error",
+                "message": truncate_text(event_text, MAX_LOG_MESSAGE_LENGTH),
+                "count": 1,
+                "first_seen": now,
+                "last_seen": now,
+                "context_before": truncate_text(event.get('context_before', ''), MAX_CONTEXT_LENGTH),
+                "context_after": truncate_text(event.get('context_after', ''), MAX_CONTEXT_LENGTH),
+                "status": "Not Open",
+                "fingerprint": fingerprint
+            }
+
+            try:
+                result = log_summary_collection.insert_one(new_error)
+                event['db_id'] = str(result.inserted_id)
+                event['finished'] = True
+                container_last_event[container_name] = {'id': str(result.inserted_id), 'after_count': 0}
+                return
+            except DuplicateKeyError:
+                # Another process inserted a matching fingerprint in the race window
+                existing_error = log_summary_collection.find_one_and_update(
+                    {"application": app_name, "log_type": "error", "fingerprint": fingerprint},
+                    {
+                        "$inc": {"count": 1},
+                        "$set": {"last_seen": now}
+                    },
+                    return_document=True
+                )
+                if existing_error:
+                    event['db_id'] = str(existing_error["_id"])
+                    event['finished'] = True
+                    container_last_event[container_name] = {'id': str(existing_error["_id"]), 'after_count': 0}
+                    return
 
         if event['type'] == 'warn':
-            existing_warn = db.query(LogSummary).filter_by(application=app_name, log_type='warn', message=event_text).first()
-            if existing_warn:
-                existing_warn.count += 1
-                existing_warn.last_seen = datetime.utcnow()
-                if event.get('context_before') and not existing_warn.context_before:
-                    existing_warn.context_before = truncate_text(event['context_before'], MAX_CONTEXT_LENGTH)
-                if event.get('context_after') and not existing_warn.context_after:
-                    existing_warn.context_after = truncate_text(event['context_after'], MAX_CONTEXT_LENGTH)
-                safe_commit(db)
-                event['db_id'] = existing_warn.id
+            fingerprint = compute_error_fingerprint(event_text)
+            now = datetime.utcnow()
+
+            if fingerprint:
+                existing_warn = log_summary_collection.find_one_and_update(
+                    {"application": app_name, "log_type": "warn", "fingerprint": fingerprint},
+                    {
+                        "$inc": {"count": 1},
+                        "$set": {"last_seen": now, "fingerprint": fingerprint}
+                    },
+                    return_document=True
+                )
+
+                if existing_warn:
+                    event['db_id'] = str(existing_warn["_id"])
+                    event['finished'] = True
+                    container_last_event[container_name] = {'id': str(existing_warn["_id"]), 'after_count': 0}
+                    return
+
+            existing_warns = list(log_summary_collection.find({"application": app_name, "log_type": "warn"}))
+            similar_warn = find_similar_error(event_text, existing_warns)
+            if similar_warn:
+                log_summary_collection.update_one(
+                    {"_id": similar_warn["_id"]},
+                    {
+                        "$inc": {"count": 1},
+                        "$set": {"last_seen": now, "fingerprint": fingerprint or similar_warn.get('fingerprint', None)}
+                    }
+                )
+                event['db_id'] = str(similar_warn["_id"])
                 event['finished'] = True
-                container_last_event[container_name] = {'id': existing_warn.id, 'after_count': 0}
+                container_last_event[container_name] = {'id': str(similar_warn["_id"]), 'after_count': 0}
                 return
 
-            new_warn = LogSummary(
-                application=app_name,
-                log_type='warn',
-                message=truncate_text(event_text, MAX_LOG_MESSAGE_LENGTH),
-                count=1,
-                first_seen=datetime.utcnow(),
-                last_seen=datetime.utcnow(),
-                context_before=truncate_text(event.get('context_before', ''), MAX_CONTEXT_LENGTH),
-                context_after=truncate_text(event.get('context_after', ''), MAX_CONTEXT_LENGTH),
-            )
-            db.add(new_warn)
-            safe_commit(db)
-            event['db_id'] = new_warn.id
-            event['finished'] = True
-            container_last_event[container_name] = {'id': new_warn.id, 'after_count': 0}
-            return
+            new_warn = {
+                "application": app_name,
+                "log_type": "warn",
+                "message": truncate_text(event_text, MAX_LOG_MESSAGE_LENGTH),
+                "count": 1,
+                "first_seen": now,
+                "last_seen": now,
+                "context_before": "",  # No context for warnings
+                "context_after": "",   # No context for warnings
+                "status": "Not Open",
+                "fingerprint": fingerprint
+            }
+
+            try:
+                result = log_summary_collection.insert_one(new_warn)
+                event['db_id'] = str(result.inserted_id)
+                event['finished'] = True
+                container_last_event[container_name] = {'id': str(result.inserted_id), 'after_count': 0}
+                return
+            except DuplicateKeyError:
+                existing_warn = log_summary_collection.find_one_and_update(
+                    {"application": app_name, "log_type": "warn", "fingerprint": fingerprint},
+                    {
+                        "$inc": {"count": 1},
+                        "$set": {"last_seen": now}
+                    },
+                    return_document=True
+                )
+                if existing_warn:
+                    event['db_id'] = str(existing_warn["_id"])
+                    event['finished'] = True
+                    container_last_event[container_name] = {'id': str(existing_warn["_id"]), 'after_count': 0}
+                    return
 
     except Exception as e:
         print(f"Error committing log event: {e}")
-        db.rollback()
-    finally:
-        db.close()
 
 
 def finalize_container_event(container_name):
@@ -279,24 +369,24 @@ def process_log(container_name, log_line):
         prev_track = container_last_event[container_name]
         if prev_track.get('after_count', 0) < 5:
             prev_event_text = format_log_event(previous_event)
-            db = SessionLocal()
             try:
-                record = db.query(LogSummary).filter_by(id=prev_track['id']).first()
+                from bson import ObjectId
+                record = log_summary_collection.find_one({"_id": ObjectId(prev_track['id'])})
                 if record:
-                    combined_after = append_log_event_context(record.context_after, prev_event_text, max_events=5)
-                    record.context_after = truncate_text(combined_after, MAX_CONTEXT_LENGTH)
-                    record.last_seen = datetime.utcnow()
-                    safe_commit(db)
+                    combined_after = append_log_event_context(record.get('context_after', ''), prev_event_text, max_events=5)
+                    log_summary_collection.update_one(
+                        {"_id": ObjectId(prev_track['id'])},
+                        {
+                            "$set": {
+                                "context_after": truncate_text(combined_after, MAX_CONTEXT_LENGTH),
+                                "last_seen": datetime.utcnow()
+                            }
+                        }
+                    )
                 prev_track['after_count'] = prev_track.get('after_count', 0) + 1
                 container_last_event[container_name] = prev_track
-            except DataError as e:
-                print(f"DataError appending event context_after: {e}")
-                db.rollback()
             except Exception as e:
                 print(f"Error appending event context_after: {e}")
-                db.rollback()
-            finally:
-                db.close()
 
     # Add new event to buffer
     event = {
@@ -380,3 +470,5 @@ def read_logs():
         return read_victoria_logs()
     else:
         raise ValueError(f"Unsupported log source: {LOG_SOURCE}")
+
+

@@ -6,47 +6,56 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from dotenv import load_dotenv
+import traceback
 
-# ensure local module imports work when running from backend/ or workspace root
+# ================================
+# LOAD ENV
+# ================================
+env_path = os.path.join(os.path.dirname(__file__), ".env")
+load_dotenv(dotenv_path=env_path)
+
+print("=== ENV DEBUG ===")
+print("SMTP_HOST:", os.getenv("SMTP_HOST"))
+print("SMTP_USER:", os.getenv("SMTP_USER"))
+print("SMTP_PASSWORD:", "SET" if os.getenv("SMTP_PASSWORD") else "NOT SET")
+print("=================")
+
 sys.path.insert(0, os.path.dirname(__file__))
 
-from database import engine, SessionLocal
-from models import Base, LogSummary, Report
-from sqlalchemy import func, or_, and_, text
-
-from similarity_service import merge_similar_error_rows, find_similar_errors
+from database import db, async_db, log_summary_collection, reports_collection
+from similarity_service import find_similar_errors
 from scheduler import start_log_reading, scheduler
 
 
 # ================================
-# LIFESPAN (MODERN STARTUP)
+# LIFESPAN
 # ================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("🚀 Starting log reader and scheduler...")
     start_log_reading()
     scheduler.start()
-
     yield
-
-    print("🛑 Shutting down scheduler...")
     scheduler.shutdown()
-
 
 app = FastAPI(lifespan=lifespan)
 
 
 # ================================
-# 🌐 CORS
+# CORS
 # ================================
-origins = [
-    "http://localhost:5173",
-    "http://localhost:5174",
-]
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:5174",
+        "http://localhost:8004",
+        "http://127.0.0.1:8004",
+        "http://localhost:8003",
+        "http://127.0.0.1:8003",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -54,50 +63,44 @@ app.add_middleware(
 
 
 # ================================
-# 🗄️ DB INIT
+# DB INIT
 # ================================
-Base.metadata.create_all(bind=engine)
-
-# Make sure MySQL uses LONGTEXT for the large logs and context columns
-if engine.dialect.name == 'mysql':
-    with engine.connect() as conn:
-        try:
-            conn.execute(text("ALTER TABLE log_summary MODIFY message LONGTEXT"))
-            conn.execute(text("ALTER TABLE log_summary MODIFY context_before LONGTEXT"))
-            conn.execute(text("ALTER TABLE log_summary MODIFY context_after LONGTEXT"))
-        except Exception as e:
-            # May already be LONGTEXT or table missing; proceed gracefully
-            print(f"DB column alter skipped or failed: {e}")
+if db is not None:
+    print("MongoDB database initialized")
+else:
+    print("MongoDB connection failed - some features may not work")
 
 
 # ================================
-# 🏠 ROOT
+# EMAIL VALIDATION
 # ================================
-@app.get("/")
-def home():
-    return {"message": "Log Monitoring Running 🚀"}
+import re
+
+def is_valid_email(email):
+    pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+    return re.match(pattern, email) is not None
 
 
 # ================================
-# 🧠 HELPER
+# EMAIL FUNCTION
 # ================================
-def _parse_iso(dt_str: str):
-    if not dt_str:
-        return None
-
-    parsed = datetime.fromisoformat(dt_str.replace('Z', '+00:00'))
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
-    return parsed
-
-
 def _send_email(to_emails, subject, body, cc=None):
-    smtp_host = os.getenv('SMTP_HOST', 'localhost')
-    smtp_port = int(os.getenv('SMTP_PORT', 25))
+    print("🔥 ENTERED _send_email FUNCTION")
+
+    smtp_host = os.getenv('SMTP_HOST')
+    smtp_port = int(os.getenv('SMTP_PORT', 587))
     smtp_user = os.getenv('SMTP_USER')
     smtp_password = os.getenv('SMTP_PASSWORD')
-    smtp_from = os.getenv('SMTP_FROM', 'noreply@example.com')
-    main_cc = os.getenv('MAIN_REPORT_EMAIL', 'main-dev@example.com')
+    smtp_from = smtp_user
+    main_cc = os.getenv('MAIN_REPORT_EMAIL')
+
+    if not smtp_user or not smtp_password:
+        return False, "SMTP credentials missing (env not loaded)"
+
+    all_emails = to_emails + (cc or [])
+    invalid_emails = [email for email in all_emails if not is_valid_email(email)]
+    if invalid_emails:
+        return False, f"Invalid email addresses: {', '.join(invalid_emails)}"
 
     cc = cc or []
     all_cc = list({main_cc, *(c.strip() for c in cc if c.strip())})
@@ -111,337 +114,372 @@ def _send_email(to_emails, subject, body, cc=None):
     msg.set_content(body)
 
     try:
+        print("🔁 Connecting to SMTP...")
         with smtplib.SMTP(smtp_host, smtp_port, timeout=30) as server:
+            server.set_debuglevel(1)
             server.ehlo()
-            if smtp_user and smtp_password:
-                server.starttls()
-                server.login(smtp_user, smtp_password)
+            server.starttls()
+            server.ehlo()
+            print("🔐 Logging in...")
+            server.login(smtp_user, smtp_password)
+            print("📤 Sending email...")
             server.send_message(msg)
-        return True
+        print("✅ Email sent successfully")
+        return True, None
+
     except Exception as e:
-        print(f"Failed to send report email: {e}")
-        return False
+        print("❌ FULL ERROR:")
+        traceback.print_exc()
+        return False, str(e)
 
 
 # ================================
-# 📊 APPLICATION SUMMARY
+# REPORT API
 # ================================
-@app.get("/applications")
-def get_applications(start_time: str = None, end_time: str = None):
-    db = SessionLocal()
-    import time
-    start_time_total = time.time()
-    print(f"get_applications: start start_time={start_time} end_time={end_time}")
-    try:
-        base_query = db.query(LogSummary)
-
-        if start_time:
-            base_query = base_query.filter(
-                LogSummary.last_seen >= _parse_iso(start_time)
-            )
-        if end_time:
-            base_query = base_query.filter(
-                LogSummary.last_seen <= _parse_iso(end_time)
-            )
-
-        applications = [
-            row[0]
-            for row in base_query.with_entities(LogSummary.application).distinct().all()
-        ]
-
-        result = []
-
-        for app_name in applications:
-            app_start = time.time()
-
-            error_query = db.query(LogSummary).filter_by(
-                application=app_name,
-                log_type="error"
-            ).filter(~LogSummary.message.ilike("%WARNING%"))
-
-            if start_time:
-                error_query = error_query.filter(
-                    LogSummary.last_seen >= _parse_iso(start_time)
-                )
-            if end_time:
-                error_query = error_query.filter(
-                    LogSummary.last_seen <= _parse_iso(end_time)
-                )
-
-            raw_error_count = error_query.count()
-            if raw_error_count <= 500:
-                errors_for_grouping = error_query.all()
-                grouped_errors_count = len(merge_similar_error_rows(errors_for_grouping))
-            else:
-                # Fallback for large volumes: distinct raw message count (approximate)
-                grouped_errors_count = error_query.with_entities(func.count(func.distinct(LogSummary.message))).scalar() or 0
-
-            # WARN QUERY
-            warn_query = db.query(LogSummary).filter_by(application=app_name).filter(
-                or_(
-                    LogSummary.log_type == "warn",
-                    and_(
-                        LogSummary.log_type == "error",
-                        LogSummary.message.ilike("%WARNING%")
-                    )
-                )
-            )
-
-            if start_time:
-                warn_query = warn_query.filter(
-                    LogSummary.last_seen >= _parse_iso(start_time)
-                )
-            if end_time:
-                warn_query = warn_query.filter(
-                    LogSummary.last_seen <= _parse_iso(end_time)
-                )
-
-            warns = warn_query.with_entities(func.sum(LogSummary.count)).scalar() or 0
-
-            min_time = error_query.with_entities(func.min(LogSummary.last_seen)).scalar()
-            max_time = error_query.with_entities(func.max(LogSummary.last_seen)).scalar()
-
-            app_elapsed = time.time() - app_start
-            print(f"get_applications: app={app_name} error_count={raw_error_count} grouped={grouped_errors_count} elapsed={app_elapsed:.3f}s")
-            result.append({
-                "application": app_name,
-                "error_types": grouped_errors_count,
-                "warns": warns,
-                "monitoring_from": min_time.isoformat() if min_time else None,
-                "monitoring_to": max_time.isoformat() if max_time else None
-            })
-
-        total_elapsed = time.time() - start_time_total
-        print(f"get_applications: done total_elapsed={total_elapsed:.3f}s")
-        return result
-
-    finally:
-        db.close()
-
-
-# ================================
-# 📄 APPLICATION DETAILS
-# ================================
-@app.get("/applications/{app}")
-def get_application(app: str):
-    db = SessionLocal()
-    try:
-        error_query = db.query(LogSummary).filter_by(
-            application=app,
-            log_type="error"
-        ).filter(~LogSummary.message.ilike("%WARNING%"))
-
-        error_count = error_query.count()
-        grouped_count = error_query.with_entities(func.count(func.distinct(LogSummary.message))).scalar() or 0
-
-        warns = db.query(func.sum(LogSummary.count)).filter_by(
-            application=app,
-            log_type="warn"
-        ).scalar() or 0
-
-        min_time = db.query(func.min(LogSummary.last_seen)).filter_by(application=app).scalar()
-        max_time = db.query(func.max(LogSummary.last_seen)).filter_by(application=app).scalar()
-
-        return {
-            "application": app,
-            "error_types": grouped_count,
-            "warns": warns,
-            "monitoring_from": min_time.isoformat() if min_time else None,
-            "monitoring_to": max_time.isoformat() if max_time else None
-        }
-
-        min_time = db.query(func.min(LogSummary.last_seen)).filter_by(application=app).scalar()
-        max_time = db.query(func.max(LogSummary.last_seen)).filter_by(application=app).scalar()
-
-        return {
-            "application": app,
-            "error_types": len(grouped),
-            "warns": warns,
-            "monitoring_from": min_time.isoformat() if min_time else None,
-            "monitoring_to": max_time.isoformat() if max_time else None
-        }
-
-    finally:
-        db.close()
-
-
-# ================================
-# ❌ ERROR DETAILS
-# ================================
-@app.get("/applications/{app}/errors")
-def get_errors(app: str, start_time: str = None, end_time: str = None):
-    db = SessionLocal()
-    try:
-        query = db.query(LogSummary).filter_by(application=app, log_type="error")
-        query = query.filter(~LogSummary.message.ilike("%WARNING%"))
-
-        if start_time:
-            query = query.filter(LogSummary.last_seen >= _parse_iso(start_time))
-        if end_time:
-            query = query.filter(LogSummary.last_seen <= _parse_iso(end_time))
-
-        merged = merge_similar_error_rows(query.all())
-
-        return [{
-            "id": err["id"],
-            "message": err["message"],
-            "count": err["count"],
-            "context_before": err["context_before"],
-            "context_after": err["context_after"],
-        } for err in merged]
-
-    finally:
-        db.close()
-
-
-# ================================
-# 💬 REPORTS
 @app.post("/reports")
 def create_report(payload: dict):
-    db = SessionLocal()
     try:
         application = payload.get('application')
         reporter = payload.get('reporter', 'unknown')
         subject = payload.get('subject', 'Error report')
         message = payload.get('message', '')
-        status = 'Open'  # fixed status in form per requirement
         developer_emails = payload.get('developers', '')
         error_summary = payload.get('error_summary', '')
 
         if not application:
-            raise HTTPException(status_code=400, detail='Application is required')
+            raise HTTPException(status_code=400, detail='Application required')
+
         if not developer_emails:
-            raise HTTPException(status_code=400, detail='Developer emails are required')
+            raise HTTPException(status_code=400, detail='Developers required')
 
-        emails = [email.strip() for email in developer_emails.split(',') if email.strip()]
-        if not emails:
-            raise HTTPException(status_code=400, detail='No valid developer email addresses provided')
-
+        emails = [e.strip() for e in developer_emails.split(',') if e.strip()]
         cc_emails = payload.get('cc', '')
 
-        report = Report(
-            application=application,
-            reporter=reporter,
-            subject=subject,
-            status=status,
-            message=message,
-            developer_emails=', '.join(emails),
-            cc_emails=cc_emails,
-            error_summary=error_summary,
-            created_at=datetime.utcnow()
+        report_doc = {
+            "application": application,
+            "reporter": reporter,
+            "subject": subject,
+            "status": 'Open',
+            "message": message,
+            "developer_emails": ', '.join(emails),
+            "cc_emails": cc_emails,
+            "error_summary": error_summary,
+            "created_at": datetime.utcnow()
+        }
+
+        result = reports_collection.insert_one(report_doc)
+
+        log_summary_collection.update_many(
+            {"application": application},
+            {"$set": {"status": "Report"}}
         )
 
-        db.add(report)
-        db.commit()
+        email_body = f"""
+Application: {application}
+Reporter: {reporter}
 
-        email_body = f"Application: {application}\nReporter: {reporter}\nStatus: {status}\n\nSummary:\n{error_summary}\n\nMessage:\n{message}\n"
-        # include CC in email (MAIN_REPORT_EMAIL always included by _send_email and cc from payload maximum overlap)
-        cc_emails_list = [c.strip() for c in cc_emails.split(',') if c.strip()]
-        send_ok = _send_email(emails, subject, email_body, cc=cc_emails_list)
+Summary:
+{error_summary}
+
+Message:
+{message}
+"""
+
+        cc_list = [c.strip() for c in cc_emails.split(',') if c.strip()]
+        print("📨 About to send email...")
+        send_ok, error = _send_email(emails, subject, email_body, cc=cc_list)
+        print("🔥 SEND RESULT:", send_ok, error)
+
+        if send_ok:
+            return {'status': 'ok', 'saved': True, 'email_sent': True}
 
         return {
-            'status': 'ok' if send_ok else 'failed',
+            'status': 'failed',
             'saved': True,
-            'email_sent': send_ok
+            'email_sent': False,
+            'error': error or 'Email send failed'
         }
 
-    except HTTPException:
-        raise
     except Exception as e:
-        db.rollback()
         print(f"Error creating report: {e}")
-        raise HTTPException(status_code=500, detail='Unable to create report')
-    finally:
-        db.close()
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 # ================================
-# Similar Errors
-@app.get("/applications/{app}/errors/{error_id}/similar")
-def get_similar_error_group(app: str, error_id: int):
-    db = SessionLocal()
+# APPLICATIONS API
+# ================================
+@app.get("/applications")
+def get_applications(start_time: str = None, end_time: str = None):
     try:
-        item = db.query(LogSummary).filter_by(application=app, log_type="error", id=error_id).first()
-        if not item:
-            raise HTTPException(status_code=404, detail="Error not found")
+        match_conditions = {}
+        if start_time or end_time:
+            time_conditions = {}
+            if start_time:
+                time_conditions["$gte"] = datetime.fromisoformat(start_time.replace('Z', '+00:00'))
+            if end_time:
+                time_conditions["$lte"] = datetime.fromisoformat(end_time.replace('Z', '+00:00'))
+            if time_conditions:
+                match_conditions["first_seen"] = time_conditions
 
-        candidates = db.query(LogSummary).filter_by(application=app, log_type="error").filter(~LogSummary.message.ilike("%WARNING%"))
-        similar = find_similar_errors(item.message, candidates.all())
+        pipeline = []
+        if match_conditions:
+            pipeline.append({"$match": match_conditions})
 
-        # Exclude base item from similar list
-        similar = [s for s in similar if s["id"] != item.id]
+        pipeline.append({
+            "$group": {
+                "_id": "$application",
+
+                # Total error events (sum of count field across all error docs)
+                "error_count": {
+                    "$sum": {"$cond": [{"$eq": ["$log_type", "error"]}, "$count", 0]}
+                },
+
+                # ✅ FIX: count one per error document — matches errors.length on detail page
+                # Previously used $addToSet on message + extra Python re-grouping loop
+                # which caused double-deduplication and gave a smaller number than detail page
+                "error_types": {
+                    "$sum": {"$cond": [{"$eq": ["$log_type", "error"]}, 1, 0]}
+                },
+
+                # Total warning events (sum of count field across all warn docs)
+                "warns": {
+                    "$sum": {"$cond": [{"$eq": ["$log_type", "warn"]}, "$count", 0]}
+                },
+
+                "first_error": {
+                    "$min": {"$cond": [{"$eq": ["$log_type", "error"]}, "$first_seen", None]}
+                },
+                "last_error": {
+                    "$max": {"$cond": [{"$eq": ["$log_type", "error"]}, "$last_seen", None]}
+                },
+                "first_warn": {
+                    "$min": {"$cond": [{"$eq": ["$log_type", "warn"]}, "$first_seen", None]}
+                },
+                "last_warn": {
+                    "$max": {"$cond": [{"$eq": ["$log_type", "warn"]}, "$last_seen", None]}
+                },
+
+                "status_value": {
+                    "$max": {
+                        "$switch": {
+                            "branches": [
+                                {"case": {"$eq": ["$status", "Report"]}, "then": 3},
+                                {"case": {"$eq": ["$status", "Open"]}, "then": 2},
+                                {"case": {"$eq": ["$status", "Not Open"]}, "then": 1},
+                                {"case": {"$eq": ["$status", "Resolved"]}, "then": 2},
+                                {"case": {"$eq": ["$status", "Close"]}, "then": 1}
+                            ],
+                            "default": 1
+                        }
+                    }
+                }
+            }
+        })
+
+        pipeline.append({
+            "$project": {
+                "application": "$_id",
+                "error_count": 1,
+                "error_types": 1,  # ✅ already correct from $group, no $size/$filter needed
+                "warns": 1,
+                "monitoring_from": {"$min": ["$first_error", "$first_warn"]},
+                "monitoring_to": {"$max": ["$last_error", "$last_warn"]},
+                "status": {
+                    "$switch": {
+                        "branches": [
+                            {"case": {"$eq": ["$status_value", 3]}, "then": "Report"},
+                            {"case": {"$eq": ["$status_value", 2]}, "then": "Open"},
+                            {"case": {"$eq": ["$status_value", 1]}, "then": "Not Open"}
+                        ],
+                        "default": "Not Open"
+                    }
+                }
+            }
+        })
+
+        results = list(log_summary_collection.aggregate(pipeline))
+
+        # ✅ REMOVED: the extra Python loop using extract_root_error / normalize_message
+        # that was re-grouping already-deduplicated DB documents and causing
+        # a smaller count than what the detail page shows via errors.length
+
+        applications = []
+        for result in results:
+            app_name = result['application']
+            applications.append({
+                'application': app_name,
+                'error_count': result.get('error_count', 0),
+                'error_types': result.get('error_types', 0),  # ✅ now matches detail page
+                'warns': result.get('warns', 0),
+                'monitoring_from': result.get('monitoring_from').isoformat() if result.get('monitoring_from') else None,
+                'monitoring_to': result.get('monitoring_to').isoformat() if result.get('monitoring_to') else None,
+            })
+
+        return applications
+
+    except Exception as e:
+        print(f"Error getting applications: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/applications/{app}")
+def get_application(app: str):
+    try:
+        log_summary_collection.update_many(
+            {"application": app},
+            {"$set": {"status": "Open"}}
+        )
+
+        error_pipeline = [
+            {"$match": {"application": app, "log_type": "error"}},
+            {"$group": {"_id": None, "count": {"$sum": "$count"}}}
+        ]
+        error_result = list(log_summary_collection.aggregate(error_pipeline))
+        error_count = error_result[0]["count"] if error_result else 0
+
+        warn_pipeline = [
+            {"$match": {"application": app, "log_type": "warn"}},
+            {"$group": {"_id": None, "count": {"$sum": "$count"}}}
+        ]
+        warn_result = list(log_summary_collection.aggregate(warn_pipeline))
+        warning_count = warn_result[0]["count"] if warn_result else 0
 
         return {
-            "base_error": {
-                "id": item.id,
-                "message": item.message,
-                "count": item.count,
-                "context_before": item.context_before,
-                "context_after": item.context_after,
-            },
-            "similar_errors": similar,
-            "total_similar_count": len(similar)
+            'application': app,
+            'error_count': error_count,
+            'warning_count': warning_count
         }
-    finally:
-        db.close()
+
+    except Exception as e:
+        print(f"Error getting application {app}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
-# ================================
-# ⚠️ WARNINGS
-# ================================
-@app.get("/applications/{app}/warnings")
-def get_warnings(app: str):
-    db = SessionLocal()
+@app.get("/applications/{app}/errors")
+def get_application_errors(app: str, start_time: str = None, end_time: str = None, limit: int = 100):
     try:
-        total = db.query(func.sum(LogSummary.count)).filter_by(
-            application=app,
-            log_type="warn"
-        ).scalar() or 0
+        match_conditions = {"application": app, "log_type": "error"}
+        if start_time or end_time:
+            time_conditions = {}
+            if start_time:
+                time_conditions["$gte"] = datetime.fromisoformat(start_time.replace('Z', '+00:00'))
+            if end_time:
+                time_conditions["$lte"] = datetime.fromisoformat(end_time.replace('Z', '+00:00'))
+            if time_conditions:
+                match_conditions["first_seen"] = time_conditions
+
+        errors = list(log_summary_collection.find(match_conditions)
+                      .sort("last_seen", -1)
+                      .limit(limit))
 
         return [{
-            "id": 0,
-            "message": "Warnings",
-            "count": total
-        }]
+            '_id': str(error['_id']),
+            'message': error['message'],
+            'count': error['count'],
+            'first_seen': error['first_seen'].isoformat() if error.get('first_seen') else None,
+            'last_seen': error['last_seen'].isoformat() if error.get('last_seen') else None,
+            'context_before': error.get('context_before', ''),
+            'context_after': error.get('context_after', '')
+        } for error in errors]
 
-    finally:
-        db.close()
+    except Exception as e:
+        print(f"Error getting errors for {app}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/applications/{app}/warnings")
+def get_application_warnings(app: str, start_time: str = None, end_time: str = None, limit: int = 100):
+    try:
+        match_conditions = {"application": app, "log_type": "warn"}
+        if start_time or end_time:
+            time_conditions = {}
+            if start_time:
+                time_conditions["$gte"] = datetime.fromisoformat(start_time.replace('Z', '+00:00'))
+            if end_time:
+                time_conditions["$lte"] = datetime.fromisoformat(end_time.replace('Z', '+00:00'))
+            if time_conditions:
+                match_conditions["first_seen"] = time_conditions
+
+        warnings = list(log_summary_collection.find(match_conditions)
+                        .sort("last_seen", -1)
+                        .limit(limit))
+
+        return [{
+            '_id': str(warning['_id']),
+            'message': warning['message'],
+            'count': warning['count'],
+            'first_seen': warning['first_seen'].isoformat() if warning.get('first_seen') else None,
+            'last_seen': warning['last_seen'].isoformat() if warning.get('last_seen') else None,
+            'context_before': '',
+            'context_after': ''
+        } for warning in warnings]
+
+    except Exception as e:
+        print(f"Error getting warnings for {app}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/applications/{app}/warnings/rows")
-def get_warning_rows(app: str, start_time: str = None, end_time: str = None, offset: int = 0, limit: int = 10):
-    db = SessionLocal()
+def get_application_warning_rows(app: str, start_time: str = None, end_time: str = None, limit: int = 100):
+    return get_application_warnings(app, start_time, end_time, limit)
+
+
+@app.get("/applications/{app}/errors/{error_id}/similar")
+def get_similar_errors(app: str, error_id: str, threshold: float = 0.8, limit: int = 100):
     try:
-        query = db.query(LogSummary).filter_by(application=app, log_type="warn")
+        from bson import ObjectId
 
-        if start_time:
-            query = query.filter(LogSummary.last_seen >= _parse_iso(start_time))
-        if end_time:
-            query = query.filter(LogSummary.last_seen <= _parse_iso(end_time))
+        target_error = log_summary_collection.find_one({"_id": ObjectId(error_id)})
+        if not target_error:
+            raise HTTPException(status_code=404, detail="Error not found")
 
-        rows = query.order_by(LogSummary.last_seen.desc()).offset(offset).limit(limit).all()
+        log_type = target_error.get('log_type', 'error')
 
-        return [
-            {
-                "id": row.id,
-                "message": row.message,
-                "count": row.count,
-                "first_seen": row.first_seen.isoformat() if row.first_seen else None,
-                "last_seen": row.last_seen.isoformat() if row.last_seen else None,
-                "context_before": row.context_before,
-                "context_after": row.context_after,
-            }
-            for row in rows
-        ]
+        rows = list(log_summary_collection.find({
+            "application": app,
+            "log_type": log_type
+        }))
 
-    finally:
-        db.close()
+        all_similar_rows = find_similar_errors(target_error['message'], rows)
+
+        similar_rows = [item for item in all_similar_rows if item['id'] != str(target_error['_id'])]
+
+        total_similar_count = sum(
+            item.get('count', 0) for item in similar_rows
+        ) + target_error.get('count', 0)
+
+        similar_preview = similar_rows[:limit]
+
+        return {
+            'application': app,
+            'log_type': log_type,
+            'base_error': {
+                'id': str(target_error['_id']),
+                'message': target_error.get('message', ''),
+                'count': target_error.get('count', 0),
+                'context_before': target_error.get('context_before', ''),
+                'context_after': target_error.get('context_after', ''),
+            },
+            'similar_errors': similar_preview,
+            'total_similar_count': total_similar_count,
+            'shown_similar_count': len(similar_preview),
+            'max_similar_shown': limit,
+        }
+
+    except Exception as e:
+        print(f"Error getting similar errors for {app}/{error_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
-# RESET
+# ================================
+# ADMIN API
 # ================================
 @app.post("/admin/reset")
-def reset_db():
-    Base.metadata.drop_all(bind=engine)
-    Base.metadata.create_all(bind=engine)
-    return {"message": "Database reset successful"}
+def reset_database():
+    try:
+        log_summary_collection.delete_many({})
+        reports_collection.delete_many({})
+        return {"status": "Database reset successfully"}
+    except Exception as e:
+        print(f"Error resetting database: {e}")
+        raise HTTPException(status_code=500, detail=str(e))

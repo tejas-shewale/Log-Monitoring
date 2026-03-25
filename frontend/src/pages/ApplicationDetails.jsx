@@ -1,6 +1,10 @@
 import { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { getApplication, getErrors, getWarnings, getWarningRows, getSimilarErrors } from '../services/api';
+import { getApplication, getErrors, getWarnings, getWarningRows, getSimilarErrors, sendReport } from '../services/api';
+import ReportModal from '../components/ReportModal';
+import ContextPanel from '../components/ContextPanel';
+import SimilarErrorsPanel from '../components/SimilarErrorsPanel';
+import WarningLogsPanel from '../components/WarningLogsPanel';
 
 function ApplicationDetails() {
   const { appName } = useParams();
@@ -28,6 +32,44 @@ function ApplicationDetails() {
 
   const [loading, setLoading] = useState(true);
 
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reportErrorMsg, setReportErrorMsg] = useState('');
+
+  const composeReportText = (application, errorRows, warnRows) => {
+    const errorCount = errorRows.reduce((acc, row) => acc + (row.count || 0), 0);
+    const warnCount = warnRows.reduce((acc, row) => acc + (row.count || 0), 0);
+
+    const errorTypes = errorRows.reduce((acc, row) => {
+      const type = row.message.trim() || 'Unknown';
+      acc[type] = (acc[type] || 0) + (row.count || 0);
+      return acc;
+    }, {});
+
+    const warnTypes = warnRows.reduce((acc, row) => {
+      const type = row.message.trim() || 'Unknown';
+      acc[type] = (acc[type] || 0) + (row.count || 0);
+      return acc;
+    }, {});
+
+    const errorTypeText = Object.entries(errorTypes)
+      .map(([type, count]) => `- ${count} x ${type}`)
+      .join('\n');
+
+    const warnTypeText = Object.entries(warnTypes)
+      .map(([type, count]) => `- ${count} x ${type}`)
+      .join('\n');
+
+    const allErrorsDetail = errorRows
+      .map((err, idx) => `${idx + 1}. [${err.count}] ${err.message}`)
+      .join('\n\n');
+
+    return `These are below errors observed today for application name: ${application}\n` +
+      `Total errors: ${errorCount}, Total warnings: ${warnCount}\n` +
+      `\nError types:\n${errorTypeText || 'None'}\n` +
+      `\nWarn types:\n${warnTypeText || 'None'}\n` +
+      `\nAll Errors:\n${allErrorsDetail || 'No errors'}\n`;
+  };
+
   const buildParams = () => {
     const params = {};
     if (startTime) params.start_time = new Date(startTime).toISOString();
@@ -54,6 +96,10 @@ function ApplicationDetails() {
       setWarnings([]);
       setWarningPage(0);
       setHasMoreWarnings(true);
+
+      const defaultReportMessage = composeReportText(appName, errorsRes.data || [], warningsRes.data || []);
+      setReportErrorMsg(defaultReportMessage);
+
       await loadWarnings(true);
     } catch (err) {
       console.error(err);
@@ -65,7 +111,7 @@ function ApplicationDetails() {
   useEffect(() => {
     fetchData();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [appName]);
+  }, [appName, startTime, endTime]);
 
   useEffect(() => {
     let timer = null;
@@ -127,6 +173,7 @@ function ApplicationDetails() {
   const handleFetchSimilar = async (errorId) => {
     try {
       const params = buildParams();
+      params.limit = 30;  // ensure full similar list up to 30 similar rows
       const res = await getSimilarErrors(appName, errorId, params);
       setSimilarErrorsMap((prev) => ({ ...prev, [errorId]: res.data }));
     } catch (err) {
@@ -147,11 +194,36 @@ function ApplicationDetails() {
   }
 
   const warnSummary = warningSummary || { count: 0, message: 'Warnings' };
-  const totalErrorCount = errors.reduce((sum, e) => sum + (e.count || 0), 0);
+  const totalErrorCount = errors.reduce((sum, error) => sum + error.count, 0);
+  const handleReportSubmit = async (data) => {
+    try {
+      const payload = {
+        application: appName,
+        reporter: data.reporter,
+        subject: data.subject,
+        message: data.message,
+        developers: data.developers,
+        cc: data.cc,
+        error_summary: data.error_summary,
+      };
+      const res = await sendReport(payload);
+      if (res.data?.status === 'ok' && res.data?.email_sent) {
+        alert('Report sent successfully.');
+      } else if (res.data?.status === 'ok' && !res.data?.email_sent) {
+        alert('Report saved but email could not be sent.');
+      } else {
+        alert('Report could not be sent.');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Report submission failed.');
+    }
+    setReportOpen(false);
+  };
 
   return (
     <div className="bg-gray-100 min-h-screen p-8">
-      <div className="max-w-6xl mx-auto">
+      <div className="max-w-7xl mx-auto">
         <div className="flex items-center justify-between mb-4">
           <button
             onClick={() => navigate('/')}
@@ -159,12 +231,20 @@ function ApplicationDetails() {
           >
             ← Back to Dashboard
           </button>
-          <button
-            onClick={refresh}
-            className="px-4 py-2 bg-indigo-500 text-white rounded hover:bg-indigo-600"
-          >
-            Refresh
-          </button>
+          <div className="flex gap-2">
+            <button
+              onClick={refresh}
+              className="px-4 py-2 bg-indigo-500 text-white rounded hover:bg-indigo-600"
+            >
+              Refresh
+            </button>
+            <button
+              onClick={() => setReportOpen(true)}
+              className="px-4 py-2 bg-red-500 text-white rounded hover:bg-red-600"
+            >
+              Report
+            </button>
+          </div>
           <div className="flex items-center gap-2">
             <label className="text-sm">Auto refresh:</label>
             <select
@@ -183,7 +263,7 @@ function ApplicationDetails() {
           </div>
         </div>
 
-        <div className="bg-white border shadow-sm rounded-lg p-6 mb-6">
+        <div className="bg-white border  shadow-sm rounded-lg p-6 mb-6">
           <h1 className="text-3xl font-bold mb-4">{appName} - Details</h1>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
@@ -221,9 +301,10 @@ function ApplicationDetails() {
                 </p>
                 <div className="mt-4 bg-gray-50 border rounded p-3">
                   <p className="text-sm font-medium">Summary (filtered)</p>
-                  <p className="text-sm text-gray-700">Total error types: {errors.length}</p>
-                  <p className="text-sm text-gray-700">Total error count: {totalErrorCount}</p>
+                  <p className="text-sm text-gray-700">Error types: {errors.length}</p>
+                  <p className="text-sm text-gray-700">Total error events: {totalErrorCount}</p>
                   <p className="text-sm text-gray-700">Total warnings: {warnSummary.count}</p>
+                  <p className="text-sm text-gray-700">Warning types loaded: {warnings.length}</p>
                 </div>
               </div>
             )}
@@ -234,7 +315,7 @@ function ApplicationDetails() {
             <h2 className="text-xl font-semibold mb-4">Errors ({errors.length})</h2>
             <div className="space-y-4">
               {errors.slice(0, showAllErrors ? errors.length : 5).map((error, index) => (
-                <div key={error.id} className="border rounded p-4">
+                <div key={error._id} className="border rounded p-4">
                   <div className="flex justify-between items-start mb-2">
                     <span className="font-medium">Type {index + 1}</span>
                     <span className="text-red-600 font-semibold">({error.count} Times)</span>
@@ -242,90 +323,28 @@ function ApplicationDetails() {
                   <pre className="text-gray-700 text-sm whitespace-pre-wrap mb-2">{error.message}</pre>
                   <div className="flex flex-wrap gap-2">
                     <button
-                      onClick={() => setExpandedError(expandedError === error.id ? null : error.id)}
+                      onClick={() => setExpandedError(expandedError === error._id ? null : error._id)}
                       className="text-blue-500 hover:text-blue-700 text-sm"
                     >
-                      {expandedError === error.id ? 'Hide Context' : 'Show Context'}
+                      {expandedError === error._id ? 'Hide Context' : 'Show Context'}
                     </button>
                     <button
-                      onClick={() => handleFetchSimilar(error.id)}
+                      onClick={() => handleFetchSimilar(error._id)}
                       className="text-green-600 hover:text-green-800 text-sm"
                     >
                       Show All Similar Errors
                     </button>
                   </div>
 
-                  {expandedError === error.id && (
-                    <div className="mt-2 p-2 bg-gray-50 rounded text-xs font-mono">
-                      {error.context_before && (
-                        <div className="mb-2">
-                          <strong>Before:</strong>
-                          <pre className="whitespace-pre-wrap">{error.context_before}</pre>
-                        </div>
-                      )}
-                      <div className="mb-2">
-                        <strong>Error:</strong>
-                        <pre className="whitespace-pre-wrap text-red-600">{error.message}</pre>
-                      </div>
-                      {error.context_after && (
-                        <div>
-                          <strong>After:</strong>
-                          <pre className="whitespace-pre-wrap">{error.context_after}</pre>
-                        </div>
-                      )}
-                    </div>
-                  )}
+                  <ContextPanel
+                    item={error}
+                    expandedId={expandedError}
+                  />
 
-                  {similarErrorsMap[error.id] && (
-                    <div className="mt-4 p-3 bg-green-50 border border-green-200 rounded">
-                      <div className="flex justify-between items-center mb-2">
-                        <h3 className="font-semibold">Similar Errors (Total: {similarErrorsMap[error.id].total_similar_count})</h3>
-                        <button
-                          onClick={() => handleCloseSimilar(error.id)}
-                          className="text-sm text-red-500 hover:text-red-700"
-                        >
-                          Close Similar
-                        </button>
-                      </div>
-                      <div className="space-y-3">
-                        <div className="p-2 bg-white rounded border">
-                          <p className="text-xs text-gray-600">Base Error:</p>
-                          {similarErrorsMap[error.id].base_error.context_before && (
-                            <div className="text-xs text-gray-500 mb-1">
-                              <strong>Before:</strong>
-                              <pre className="whitespace-pre-wrap">{similarErrorsMap[error.id].base_error.context_before}</pre>
-                            </div>
-                          )}
-                          <pre className="whitespace-pre-wrap text-sm text-red-600">{similarErrorsMap[error.id].base_error.message}</pre>
-                          {similarErrorsMap[error.id].base_error.context_after && (
-                            <div className="text-xs text-gray-500 mt-1">
-                              <strong>After:</strong>
-                              <pre className="whitespace-pre-wrap">{similarErrorsMap[error.id].base_error.context_after}</pre>
-                            </div>
-                          )}
-                          <p className="text-xs text-gray-500">Count: {similarErrorsMap[error.id].base_error.count}</p>
-                        </div>
-                        {similarErrorsMap[error.id].similar_errors.map((sim) => (
-                          <div key={sim.id} className="p-2 bg-white rounded border">
-                            <p className="text-xs text-gray-600">Similar Error (count: {sim.count})</p>
-                            {sim.context_before && (
-                              <div className="text-xs text-gray-500 mb-1">
-                                <strong>Before:</strong>
-                                <pre className="whitespace-pre-wrap">{sim.context_before}</pre>
-                              </div>
-                            )}
-                            <pre className="whitespace-pre-wrap text-sm text-red-600">{sim.message}</pre>
-                            {sim.context_after && (
-                              <div className="text-xs text-gray-500 mt-1">
-                                <strong>After:</strong>
-                                <pre className="whitespace-pre-wrap">{sim.context_after}</pre>
-                              </div>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                  <SimilarErrorsPanel
+                    similarData={similarErrorsMap[error._id]}
+                    onClose={() => handleCloseSimilar(error._id)}
+                  />
                 </div>
               ))}
             </div>
@@ -366,31 +385,25 @@ function ApplicationDetails() {
                 </button>
               </div>
 
-              {showWarningsDetail && (
-                <div
-                  className="mt-4 max-h-72 overflow-y-auto space-y-2 border rounded p-2"
-                  onScroll={handleWarningScroll}
-                >
-                  {warnings.map((warning) => (
-                    <div key={warning.id} className="p-2 bg-white border rounded">
-                      <p className="text-xs break-words whitespace-pre-wrap">{warning.message}</p>
-                      <p className="text-[11px] text-gray-500">Count: {warning.count}</p>
-                      <p className="text-[11px] text-gray-400">{warning.first_seen} - {warning.last_seen}</p>
-                    </div>
-                  ))}
-                  {warningLoading && <p className="text-xs text-gray-500">Loading more warnings...</p>}
-                  {!hasMoreWarnings && !warningLoading && warnings.length > 0 && (
-                    <p className="text-xs text-gray-500">No more warnings</p>
-                  )}
-                  {!warningLoading && warnings.length === 0 && (
-                    <p className="text-xs text-gray-500">No warning logs yet.</p>
-                  )}
-                </div>
-              )}
+              <WarningLogsPanel
+                warnings={warnings}
+                warningLoading={warningLoading}
+                hasMoreWarnings={hasMoreWarnings}
+                showWarningsDetail={showWarningsDetail}
+                onToggle={() => setShowWarningsDetail(!showWarningsDetail)}
+                onScroll={handleWarningScroll}
+              />
             </div>
           </div>
         </div>
       </div>
+      <ReportModal
+        open={reportOpen}
+        onClose={() => setReportOpen(false)}
+        appName={appName}
+        errorMessage={reportErrorMsg}
+        onSubmit={handleReportSubmit}
+      />
     </div>
   );
 }
