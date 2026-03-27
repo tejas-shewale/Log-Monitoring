@@ -17,7 +17,8 @@ function ApplicationDetails() {
   const [warningPage, setWarningPage] = useState(0);
   const [hasMoreWarnings, setHasMoreWarnings] = useState(true);
   const [warningLoading, setWarningLoading] = useState(false);
-  const [similarErrorsMap, setSimilarErrorsMap] = useState({});
+  const [activeSimilarError, setActiveSimilarError] = useState(null);
+  const [similarData, setSimilarData] = useState(null);
 
   const [startTime, setStartTime] = useState('');
   const [endTime, setEndTime] = useState('');
@@ -34,6 +35,7 @@ function ApplicationDetails() {
 
   const [reportOpen, setReportOpen] = useState(false);
   const [reportErrorMsg, setReportErrorMsg] = useState('');
+  const [similarErrorsMap, setSimilarErrorsMap] = useState({});
 
   const composeReportText = (application, errorRows, warnRows) => {
     const errorCount = errorRows.reduce((acc, row) => acc + (row.count || 0), 0);
@@ -51,22 +53,12 @@ function ApplicationDetails() {
       return acc;
     }, {});
 
-    const errorTypeText = Object.entries(errorTypes)
-      .map(([type, count]) => `- ${count} x ${type}`)
-      .join('\n');
-
-    const warnTypeText = Object.entries(warnTypes)
-      .map(([type, count]) => `- ${count} x ${type}`)
-      .join('\n');
-
     const allErrorsDetail = errorRows
       .map((err, idx) => `${idx + 1}. [${err.count}] ${err.message}`)
       .join('\n\n');
 
     return `These are below errors observed today for application name: ${application}\n` +
       `Total errors: ${errorCount}, Total warnings: ${warnCount}\n` +
-      `\nError types:\n${errorTypeText || 'None'}\n` +
-      `\nWarn types:\n${warnTypeText || 'None'}\n` +
       `\nAll Errors:\n${allErrorsDetail || 'No errors'}\n`;
   };
 
@@ -173,20 +165,26 @@ function ApplicationDetails() {
   const handleFetchSimilar = async (errorId) => {
     try {
       const params = buildParams();
-      params.limit = 30;  // ensure full similar list up to 30 similar rows
+      params.limit = 30;
+
       const res = await getSimilarErrors(appName, errorId, params);
-      setSimilarErrorsMap((prev) => ({ ...prev, [errorId]: res.data }));
+
+      setSimilarErrorsMap((prev) => ({
+        ...prev,
+        [errorId]: res.data
+      }));
+      setActiveSimilarError(errorId);
     } catch (err) {
       console.error(err);
     }
   };
 
   const handleCloseSimilar = (errorId) => {
-    setSimilarErrorsMap((prev) => {
-      const updated = { ...prev };
-      delete updated[errorId];
-      return updated;
-    });
+    setActiveSimilarError(null);
+    setSimilarErrorsMap((prev) => ({
+      ...prev,
+      [errorId]: null
+    }));
   };
 
   if (loading) {
@@ -341,10 +339,12 @@ function ApplicationDetails() {
                     expandedId={expandedError}
                   />
 
-                  <SimilarErrorsPanel
-                    similarData={similarErrorsMap[error._id]}
-                    onClose={() => handleCloseSimilar(error._id)}
-                  />
+                  {similarErrorsMap[error._id] && (
+                    <SimilarErrorsPanel
+                      similarData={similarErrorsMap[error._id]}
+                      onClose={() => handleCloseSimilar(error._id)}
+                    />
+                  )}
                 </div>
               ))}
             </div>

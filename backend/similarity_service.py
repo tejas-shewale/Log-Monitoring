@@ -1,21 +1,19 @@
-from rapidfuzz import fuzz
+from rapidfuzz import fuzz 
 import re
-import hashlib
+import hashlib # For generating deterministic fingerprints of normalized messages
 
 SIMILARITY_THRESHOLD = 85  # Increased threshold for stricter matching
 
 
-# ============================================================
 # NORMALIZATION
-# ============================================================
 
 # Strips leading "2026-03-25 12:36:22 ERROR [logger] (thread) APPNAME - "
 _LOG_PREFIX_RE = re.compile(
     r'^\s*'
     r'(?:\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s+)?'  # timestamp
-    r'(?:ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE)\s+'                     # log level
-    r'(?:\[.*?\]\s*)?'                                                 # [logger]
-    r'(?:\(.*?\)\s*)?'                                                 # (thread)
+    r'(?:ERROR|WARN(?:ING)?|INFO)\s+'                              # log level
+    r'(?:\[.*?\]\s*)?'                                                 # [logger]  EG. [com.example.MyClass]
+    r'(?:\(.*?\)\s*)?'                                                 # (thread) eg. (main), (http-nio-8080-exec-1)
     r'(?:[A-Z0-9_\-]+\s+-\s+)?',                                      # APPNAME -
     re.IGNORECASE
 )
@@ -29,9 +27,9 @@ _STACK_LINE_RE = re.compile(
     r'^\s*(?:at\s+\S|\tat\s+\S|Caused\s+[Bb]y\s*:|\.\.\.)'
 )
 
-
+# This regex is used to identify stack trace(eg. at com.example.MyClass.myMethod ) lines so that we can treat them differently during normalization.
 def _is_stack_line(line):
-    return bool(_STACK_LINE_RE.match(line))
+    return bool(_STACK_LINE_RE.match(line)) 
 
 
 def _strip_log_prefix(line):
@@ -106,6 +104,7 @@ def _normalize_exception_name(text):
         text = re.sub(pattern, replacement, text)
     
     return text
+
 
 
 def normalize_message(message):

@@ -1,9 +1,11 @@
 import axios from "axios";
 
 const API = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || "http://127.0.0.1:8003"
+  baseURL: import.meta.env.VITE_API_URL || "http://127.0.0.1:8004" // Default to localhost:8004 backend if VITE_API_URL is not set
 });
 
+
+// API functions
 export const getApplications = (params = {}) => API.get("/applications", { params });
 export const getApplication = (app) => API.get(`/applications/${app}`);
 export const getErrors = (app, params = {}) => API.get(`/applications/${app}/errors`, { params });

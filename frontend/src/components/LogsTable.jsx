@@ -14,7 +14,7 @@ function LogsTable() {
   const [autoRefreshInterval, setAutoRefreshInterval] = useState(0);
   const [isAutoRefreshing, setIsAutoRefreshing] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
-  const [reportTarget, setReportTarget] = useState(null);
+  const [reportTarget, setReportTarget] = useState('');
   const [reportErrorMsg, setReportErrorMsg] = useState('');
   const [reportFeedback, setReportFeedback] = useState('');
 
@@ -131,10 +131,6 @@ const fetchApplications = useCallback(async (start = '', end = '') => {
       `All entries:\n${details}`;
   };
 
-  const openReport = (appName) => {
-    navigate(`/report/${appName}`);
-  };
-
   const handleResetDatabase = async () => {
     try {
       await resetDatabase();
@@ -170,6 +166,12 @@ const fetchApplications = useCallback(async (start = '', end = '') => {
       setReportFeedback('Report submission failed.');
     }
     setReportOpen(false);
+  };
+
+  const openReport = (appName, errorMsg = '') => {
+    setReportTarget(appName);
+    setReportErrorMsg(errorMsg);
+    setReportOpen(true);
   };
 
   return (

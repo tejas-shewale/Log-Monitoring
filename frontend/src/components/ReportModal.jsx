@@ -13,21 +13,20 @@ function ReportModal({ open, onClose, appName, errorMessage, onSubmit }) {
     'tejas.shewale@definedge.com',
     'vishakha.dadhe@definedge.com',
     'divyanshu.bisen@definedge.com',
-
   ];
+
 
   const developerList = [
     { name: 'Vishakha Dadhe', email: 'vishakha.dadhe@definedge.com' },
     { name: 'Tejas Shewale', email: 'tejasshewale0502@gmail.com' },
-    { name: 'Divyanshu Bisen', email: 'divyanshu.bisen@definedge.com' },
-    
+    { name: 'Divyanshu Bisen', email: 'divyanshu.bisen@definedge.com' },  
   ];
 
   const ccList = [
-      { name: 'Tejas Shewale', email: 'tejshewale007@gmail.com' },
-      { name: 'Vishakha Dadhe', email: 'vishakha.dadhe@definedge.com' },
-      { name: 'Prasad Bhosale', email: 'prasad.bhosale@definedge.com' },
-    
+    { name: 'Rajesh Jangid', email: 'rajesh.jangid@definedge.com' },
+    { name: 'Tejas Shewale', email: 'tejshewale007@gmail.com' },
+    { name: 'Vishakha Dadhe', email: 'vishakha.dadhe@definedge.com' },
+  
   ];
 
   // MultiSelect component

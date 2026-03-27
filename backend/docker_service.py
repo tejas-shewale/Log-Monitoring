@@ -1,23 +1,25 @@
-import os
-import docker
-import re
-
-from pymysql import OperationalError
-from pymongo.errors import DuplicateKeyError
-from database import log_summary_collection
+import os # for environment variable configuration
+import docker # Docker SDK for Python to read container logs
+import re # for regex log classification and normalization
+ 
+from pymysql import OperationalError # for handling DB commit errors and retries
+from pymongo.errors import DuplicateKeyError # for handling fingerprint
+from database import log_summary_collection # MongoDB collection for log summaries
 from database import db
 from similarity_service import find_similar_error, compute_error_fingerprint
 from datetime import datetime
 from time import sleep
 import threading
-
+ 
 # Config flag to choose log source: 'docker', 'loki', or 'victoria'
 LOG_SOURCE = os.getenv('LOG_SOURCE', 'docker').lower()
+
 
 MAX_LOG_MESSAGE_LENGTH = 150000
 MAX_CONTEXT_LENGTH = 100000
 
 
+# This is used to ensure that our log event commits are resilient to transient DB issues, especially under concurrent load when multiple events may be trying to update the same error/warn records.
 def safe_commit(db, retries=3, wait=0.1):
     for i in range(retries):
         try:
@@ -36,6 +38,7 @@ def safe_commit(db, retries=3, wait=0.1):
     return False
 
 
+# Utility function to truncate log messages and context to prevent excessively large entries from overwhelming the database or UI. 
 def truncate_text(text, max_len):
     if not text:
         return text
@@ -62,7 +65,7 @@ PREFIX_REMOVE_REGEX = re.compile(
     re.IGNORECASE
 )
 
-
+# Normalizes a log line by stripping whitespace and removing common prefixes like timestamps and log levels.
 def _normalize_log_line(line):
     if not line:
         return ''
@@ -72,6 +75,7 @@ def _normalize_log_line(line):
     return PREFIX_REMOVE_REGEX.sub('', stripped).strip()
 
 
+# Determine if a log line is an exception header line, which typically indicates the start of a stack trace.
 def is_exception_header_line(line):
     stripped = _normalize_log_line(line)
     if not stripped:
@@ -88,6 +92,7 @@ def is_exception_header_line(line):
     return False
 
 
+# Check if a stack trace line is a duplicate of recent lines in the same event to avoid bloating the event with repeated stack frames.
 def _is_duplicate_stack_line(event, line):
     normalized = line.strip()
     if not event['lines']:
@@ -100,6 +105,8 @@ def _is_duplicate_stack_line(event, line):
     return normalized in recent
 
 
+
+# Determine if a log line is part of a stack trace. This includes lines that start with 'at ' or package paths, but excludes lines that look like exception headers.
 def is_stack_trace_line(line):
     stripped = _normalize_log_line(line)
     if not stripped:
@@ -114,6 +121,7 @@ def is_stack_trace_line(line):
     return False
 
 
+# Classify log line into 'error', 'warn', 'stacktrace', or 'info' based on content and patterns.
 def classify_log(log):
     if WARN_PATTERN.search(log):
         return 'warn'
@@ -131,10 +139,12 @@ def is_new_event_line(line):
     return not is_stack_trace_line(line)
 
 
+# Format a log event's lines into a single text block for storage and fingerprinting.
 def format_log_event(event):
     return "\n".join(event.get("lines", []))
 
 
+# Append a new log event's text to existing context, separated by a delimiter, and keep only the most recent events up to max_events.
 def append_log_event_context(existing_context, event_text, max_events=5):
     if not existing_context:
         return event_text
@@ -146,6 +156,7 @@ def append_log_event_context(existing_context, event_text, max_events=5):
     return separator.join(events)
 
 
+# Retrieve context logs around a specific event index for a container, deduplicating by log text to avoid repeated stack frames or messages. Returns separate before and after context strings.
 def get_context_logs(container_name, index):
     events = log_buffers.get(container_name, [])
     # Include 5 previous and 5 subsequent events, but deduplicate by event text
@@ -172,6 +183,7 @@ def get_context_logs(container_name, index):
     return before_text, after_text
 
 
+# Commit a log event to the database, handling deduplication for errors and warnings, and updating context for related events. This is called when an error/warn event is closed by a subsequent non-stack trace line or when finalizing on container stop.
 def commit_log_event(container_name, event):
     if not event or event.get('type') not in ('error', 'warn'):
         return
@@ -294,8 +306,6 @@ def commit_log_event(container_name, event):
                 "count": 1,
                 "first_seen": now,
                 "last_seen": now,
-                "context_before": "",  # No context for warnings
-                "context_after": "",   # No context for warnings
                 "status": "Not Open",
                 "fingerprint": fingerprint
             }
@@ -412,8 +422,9 @@ def process_log(container_name, log_line):
     # For error/warn events, we defer DB commit until the event is closed by a later non-stack trace line
     return
 
+# Main function to read logs from the selected source and process them. For Docker, we read logs in live tail mode from all running containers and spawn a thread for each container to handle its logs concurrently.
 def read_docker_logs():
-    """Read from Docker container logs, in live tail mode."""
+  
     containers = client.containers.list()
     threads = []
     for container in containers:
@@ -434,12 +445,9 @@ def read_docker_logs():
     # Threads are daemon, so they will exit when main process exits
 
 
+# Placeholder to read logs from Loki. This is where you integrate with Loki's HTTP API / query. Keep existing Docker implementation. Replace or augment it for production.
 def read_loki_logs():
-    """Placeholder to read logs from Loki.
 
-    This is where you integrate with Loki's HTTP API / query.
-    Keep existing Docker implementation. Replace or augment it for production.
-    """
     # TODO: add Loki host/URL/auth config and query loop.
     # Example:
     # loki_url = os.getenv('LOKI_URL', 'http://localhost:3100')

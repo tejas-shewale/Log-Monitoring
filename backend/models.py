@@ -4,7 +4,7 @@ from datetime import datetime
 LOG_SUMMARY_SCHEMA = {
     "application": str,
     "log_type": str,  # 'error' or 'warn'
-    "message": str,
+    "message": str, # the error/warning message (after normalization)
     "count": int,
     "first_seen": datetime,
     "last_seen": datetime,

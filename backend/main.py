@@ -1,17 +1,17 @@
-import os
-import sys
-import smtplib
-from email.message import EmailMessage
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from contextlib import asynccontextmanager
-from datetime import datetime, timezone
-from dotenv import load_dotenv
-import traceback
+import os # for environment variable configuration
+import sys # for dynamic path manipulation to import local modules
+import smtplib # for sending emails via SMTP
+from email.message import EmailMessage # for constructing email messages with proper headers and content
+from fastapi import FastAPI, HTTPException # for building the API and handling HTTP exceptions
+from fastapi.middleware.cors import CORSMiddleware # for enabling CORS to allow frontend access to the API
+from contextlib import asynccontextmanager # for managing lifespan events in FastAPI (startup/shutdown)
+from datetime import datetime, timezone 
+from dotenv import load_dotenv 
+import traceback # for detailed error logging in email sending function
 
-# ================================
+
+
 # LOAD ENV
-# ================================
 env_path = os.path.join(os.path.dirname(__file__), ".env")
 load_dotenv(dotenv_path=env_path)
 
@@ -28,9 +28,8 @@ from similarity_service import find_similar_errors
 from scheduler import start_log_reading, scheduler
 
 
-# ================================
+
 # LIFESPAN
-# ================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     start_log_reading()
@@ -41,20 +40,15 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
-# ================================
 # CORS
-# ================================
 app.add_middleware(
     CORSMiddleware,
+
     allow_origins=[
-        "http://localhost:5173",
-        "http://localhost:5174",
-        "http://127.0.0.1:5173",
-        "http://127.0.0.1:5174",
-        "http://localhost:8004",
-        "http://127.0.0.1:8004",
-        "http://localhost:8003",
-        "http://127.0.0.1:8003",
+        "http://localhost:5173",  # frontend active host
+        "http://127.0.0.1:5173",  # frontend active host (IP form)
+         "http://localhost:8004",  # backend API host
+        "http://127.0.0.1:8004",  # backend API host (IP form)
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -175,15 +169,15 @@ def create_report(payload: dict):
         )
 
         email_body = f"""
-Application: {application}
-Reporter: {reporter}
+            Application: {application}
+            Reporter: {reporter}
 
-Summary:
-{error_summary}
+            Summary:
+            {error_summary}
 
-Message:
-{message}
-"""
+            Message:
+            {message}
+            """
 
         cc_list = [c.strip() for c in cc_emails.split(',') if c.strip()]
         print("📨 About to send email...")
@@ -234,9 +228,7 @@ def get_applications(start_time: str = None, end_time: str = None):
                     "$sum": {"$cond": [{"$eq": ["$log_type", "error"]}, "$count", 0]}
                 },
 
-                # ✅ FIX: count one per error document — matches errors.length on detail page
-                # Previously used $addToSet on message + extra Python re-grouping loop
-                # which caused double-deduplication and gave a smaller number than detail page
+                
                 "error_types": {
                     "$sum": {"$cond": [{"$eq": ["$log_type", "error"]}, 1, 0]}
                 },
@@ -276,11 +268,12 @@ def get_applications(start_time: str = None, end_time: str = None):
             }
         })
 
+        # This is used to project the final fields we want to return, including calculating the monitoring time range and determining the overall status based on the max status value across all logs for that application. This way, if any log is in "Report" status, the whole application is considered "Report", otherwise if any log is "Open" it's "Open", etc.
         pipeline.append({
             "$project": {
                 "application": "$_id",
                 "error_count": 1,
-                "error_types": 1,  # ✅ already correct from $group, no $size/$filter needed
+                "error_types": 1, 
                 "warns": 1,
                 "monitoring_from": {"$min": ["$first_error", "$first_warn"]},
                 "monitoring_to": {"$max": ["$last_error", "$last_warn"]},
@@ -299,10 +292,8 @@ def get_applications(start_time: str = None, end_time: str = None):
 
         results = list(log_summary_collection.aggregate(pipeline))
 
-        # ✅ REMOVED: the extra Python loop using extract_root_error / normalize_message
-        # that was re-grouping already-deduplicated DB documents and causing
-        # a smaller count than what the detail page shows via errors.length
-
+        
+        # We return the list of applications with their error/warning counts, monitoring time range, and overall status. The frontend can use this to display the application list and filter/sort as needed.
         applications = []
         for result in results:
             app_name = result['application']
@@ -322,6 +313,7 @@ def get_applications(start_time: str = None, end_time: str = None):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+# APPLICATION DETAIL API
 @app.get("/applications/{app}")
 def get_application(app: str):
     try:
@@ -483,3 +475,5 @@ def reset_database():
     except Exception as e:
         print(f"Error resetting database: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+    
+    

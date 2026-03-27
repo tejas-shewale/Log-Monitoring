@@ -1,5 +1,5 @@
-import React from 'react';
 
+// This component displays the similar errors panel with the base error and its similar errors.
 function SimilarErrorsPanel({ similarData, onClose }) {
   if (!similarData) return null;
 
